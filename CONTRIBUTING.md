@@ -46,8 +46,4 @@ ruff check models/ utils/ scripts/ ieee_scripts/ tests/
 - `models/` and `utils/` implement the exact architecture and feature
   extraction used to produce the results reported in the paper. Changes here
   should not alter model behavior, training dynamics, or evaluation numbers
-  without an accompanying re-evaluation — see `AUDIT_FINDINGS.md` for known
-  issues that are documented but intentionally not fixed.
-- `.github/instructions/rules.instructions.md` has project-specific
-  conventions (PowerShell on Windows, MediaPipe as the feature backend, LOOCV
-  protocol, etc.) worth reading before making changes to the pipeline.
+  without an accompanying re-evaluation.
