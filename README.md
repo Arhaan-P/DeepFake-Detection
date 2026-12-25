@@ -2,63 +2,95 @@
 
 Detects face-swap deepfakes by verifying identity from **skeletal gait** instead of facial features. Face-swap generators composite a synthesised face through a mask confined to the facial region — the body underneath still walks the way the source person walks. Given a video and a claimed identity, the system extracts a 78-dimensional per-frame gait descriptor via MediaPipe and classifies the discrepancy between the observed sequence and the claimed identity's enrolled signature, using a difference-based temporal convolutional verification network.
 
-Full method, evaluation, and limitations are in the accompanying paper (`paper/deepfake_paper.tex`); this README covers running the code.
+This README covers running the code.
 
 ## Key Idea
 
-Behavioural biometrics have been applied to deepfake detection since 2019, and whole-body pose/motion cues since 2024–2025 (see `paper/deepfake_paper.bib` for the related-work citations). What's under-explored is using **locomotion gait-cycle skeletal dynamics as the primary discriminative feature** for verifying a claimed identity in a face-swapped video, under a subject-disjoint evaluation protocol. This is a niche rather than a vacant space — see the paper's Related Work section for how it's positioned against gait-recognition and face-forgery-detection literature.
+A face swap changes whom a video appears to show, but not the body in it. If the claimed person has enrolled walking footage, the body in a video can be checked against that claim. The verdict is **identity inconsistency**, not proof of synthesis: the method needs enrolment and a visible full body, cannot flag a synthetic person who makes no claim, and cannot tell a swap apart from a real person who is simply not the claimed identity.
+
+The short version of our findings: skeletal pose is a **usable but weak** identity-consistency cue, not a general deepfake detector.
 
 ## Results
 
-Numbers below are pooled/per-fold statistics from `outputs/evaluation/loocv/loocv_results.json`, reproducible via `python scripts/generate_figures/generate_all.py`. Full derivation in the paper (Section V).
+GaitDeepfake-13: 13 subjects, 66 original walking recordings. Evaluation is leave-one-subject-out; each recording is claimed against all 13 identities (858 trials: 66 genuine, 792 impostor). A reference averages one frontal and one side recording of the claimed identity and never includes the probe or any augmented clip.
 
-### LOOCV Evaluation (13-fold, subject-disjoint, 2,240 verification pairs)
+| Metric | Value |
+| ------ | ----- |
+| ROC-AUC | **79.1%** (subject-bootstrap 95% CI 72.2–85.1) |
+| EER | 28.9% |
+| FAR / FRR at thresholds fixed on training subjects (equal-error point) | 28.8% / 29.3% |
+| FAR / FRR at thresholds fixed on training subjects (5% FAR point) | 4.0% / 84.3% |
+| Rank-1 identification (chance 7.7%) | 25.8% |
 
-| Metric    | Per-fold (mean ± std) | Pooled     |
-| --------- | ---------------------- | ---------- |
-| ROC-AUC   | 95.10% ± 3.08%          | **94.95%** |
-| Accuracy  | 87.04% ± 3.65%          | 87.01%     |
-| F1 Score  | 87.12% ± 3.77%          | 87.15%     |
-| Precision | 86.51% ± 4.72%          | 86.20%     |
-| Recall    | 88.23% ± 6.82%          | 88.12%     |
-| EER       | 12.27% ± 3.80%          | 12.77%     |
+The model should not be used to name the source of a body, and low-false-accept operation is not viable. Scores are not calibrated probabilities.
 
-Youden-optimal threshold (pooled ROC): **τ\* = 0.7737** (TPR 83.57%, FPR 8.48%, J = 0.7509). Per-fold accuracy/F1/precision/recall above are computed at the network's native τ = 0.5 argmax — the two operating points shouldn't be quoted interchangeably (paper Section VI-C).
+### Sensitivity to the evaluation protocol
 
-### Architectural Ablation
+Subject-disjoint training alone does not make verification trials independent. Under a permissive protocol, where references average every extracted copy including the probe's own, the same kind of model reaches 94.9% ROC-AUC. Each row below applies one further change to the rows above it (pooled, one or two seeds, seed noise about two points).
 
-The model also contains an auxiliary CNN+BiLSTM+Transformer embedding branch (see [Architecture](#architecture)) that is *not* on the decision path. A paired 13-fold × 3-seed LOOCV ablation (n=39 observations per variant) tests whether it should be — every configuration that wires it onto the decision path is significantly worse than the deployed raw-difference network:
+| Protocol | ROC-AUC (%) | EER (%) |
+| -------- | ----------- | ------- |
+| Permissive: references average all copies, test-fold statistics, augmented probes | 94.9 | 12.7 |
+| + z-score statistics from training subjects | 92.9 | 14.6 |
+| + references from originals only (probe still included) | 87.1 | 22.7 |
+| + held-out reference removed from training negatives | 93.7 | 14.9 |
+| + unaugmented probes, all 13 claims | 99.3 | 3.7 |
+| + probe removed from its own reference at test | 70.3 | 33.9 |
+| + equal-size references | 67.9 | 36.8 |
+| + probe's parent removed from training references | 83.8 | 24.6 |
+| **+ view-balanced references (used for all results here)** | **79.1** | **28.9** |
 
-| Variant             | Params  | ROC-AUC (%)      | Δ vs. deployed | p (paired) |
-| -------------------- | ------- | ----------------- | -------------- | ---------- |
-| **Raw (deployed)**   | 133,058 | **94.25 ± 3.09**  | —              | —          |
-| Raw + CNN            | 434,690 | 91.72 ± 4.13       | −2.53          | 2.9e-04    |
-| Raw + Transformer    | 712,002 | 90.37 ± 5.13       | −3.88          | 3.5e-05    |
-| Raw + Hybrid         | 980,994 | 90.03 ± 6.11       | −4.22          | 3.7e-04    |
-| Raw + BiLSTM         | 379,074 | 88.32 ± 6.08       | −5.93          | 1.7e-07    |
-| Hybrid only (no raw) | 876,162 | 50.70 ± 20.81      | −43.55         | 1.1e-15    |
+### What carries the decision
 
-Reproduce with `python scripts/evaluation/ablation_loocv.py`. Full protocol and interpretation in the paper (Section VI-F). `scripts/evaluation/ablation_study.py` is an earlier, superseded version of this experiment, kept for provenance — its numbers should not be used.
+| Verifier input or method | ROC-AUC (%) [95% CI] | EER (%) |
+| ------------------------ | -------------------- | ------- |
+| Full 78-D sequence | 79.1 [72, 85] | 28.9 |
+| Same-view reference | 72.2 [63, 80] | 34.4 |
+| Cross-view reference | 75.3 [68, 82] | 31.3 |
+| Coordinates only | 80.0 [75, 85] | 28.6 |
+| Joint angles only | 54.3 [48, 61] | 46.9 |
+| Velocities only | 57.1 [52, 62] | 43.4 |
+| Static (per-clip time mean) | 77.8 [71, 85] | 30.3 |
+| Dynamic (clip mean removed) | 59.2 [54, 64] | 42.3 |
+| Frame order shuffled | 81.2 [77, 85] | 26.9 |
+| Torso-scaled coordinates | 77.7 [72, 83] | 28.2 |
+| Pool-then-compare Siamese | 74.6 [65, 84] | 32.6 |
+| Raw + BiLSTM | 76.6 [69, 84] | 29.5 |
+| Raw + Transformer | 76.8 [72, 82] | 30.4 |
+| Per-timestep Euclidean distance (no training) | 49.0 [45, 53] | 51.6 |
+| DTW distance (no training) | 48.7 [43, 54] | 53.0 |
+| GaitGraph with CASIA-B weights | 57.7 [52, 64] | 42.4 |
 
-### Face-Swap Video Validation
+The separation comes mainly from **per-clip body configuration**, not walking dynamics. Architecture differences are small relative to the confidence intervals.
 
-3 FaceFusion/InSwapper face-swap clips (one enrolled subject's face composited onto another's walking footage), scored against the claimed (face) identity at τ\* = 0.7737:
+### CASIA-B
 
-| Clip | Similarity to claimed identity | Verdict            | Matched true body source | Similarity to match |
-| ---- | ------------------------------- | ------------------- | -------------------------- | --------------------- |
-| 1    | 0.0057                          | IDENTITY_MISMATCH   | ✓                           | 0.9999                |
-| 2    | 0.0003                          | IDENTITY_MISMATCH   | ✓                           | 0.9999                |
-| 3    | <0.0001                         | IDENTITY_MISMATCH   | ✓                           | 0.99999               |
+Public benchmark using the HRNet poses released by GaitGraph, restricted to the eight joints shared with COCO in 2-D (36-D). 50 unseen test subjects, ROC-AUC, same-view reference.
 
-3/3 correctly rejected the claimed identity and matched the true body source. n=3 from a single generator under one masking configuration — an existence check consistent with the core hypothesis, not a statistically powered claim (paper Section VI-G).
+| Method | Normal | Bag | Clothing |
+| ------ | ------ | --- | -------- |
+| Temporal CNN, same-view training | 95.3 | 91.9 | 85.1 |
+| Temporal CNN, mixed-view training | 97.5 | 93.3 | 80.9 |
+| Static template (no training) | 91.6 | 86.8 | 76.1 |
+| GaitGraph (pretrained) | 99.8 | 99.4 | 98.8 |
 
-### Explainability
+GaitGraph outperforms this verifier on every condition and is far more stable across views. With a 90° reference and other-view probes, mixed-view training reaches 83.9 / 80.4 / 68.0 against GaitGraph's 99.5 / 98.7 / 98.1.
 
-Gradient-times-input attribution over the 12 gait keypoints (26 samples, 2 per identity). Top joints: left shoulder (1.000), right heel (0.940), left foot index (0.931), left knee (0.897). By feature group, against dimensional share: coordinates 47.68% (1.03× their 46.15% dimensional share), velocities 37.40% (0.81×), joint angles 14.92% (**1.94×** their 7.69% share — the most information-dense block per dimension, despite being the smallest). Full ranking in the paper (Section VII) and figures 10–11.
+### Face-swap clips
+
+Three FaceFusion/InSwapper clips (face-only mask), each scored by models that exclude both its body and face subjects, over 3 seeds. The claimed (face) identity was rejected in **7 of 9** runs and the true body ranked first in **6 of 9**. Other enrolled identities were often accepted too, so a claim of one of those would pass. PCK@0.05 between source and swapped pose was 67–89%. Three clips from one generator are an existence check and yield no detection rate.
+
+### Limitations
+
+13 subjects give wide intervals. There is no labelled session, clothing or environment variation, and frame rate differs between subjects, so identity is partly confounded with capture device. The pose estimator sees the whole image, so dropping facial landmarks does not make it independent of the face.
+
+### Reproducing these numbers
+
+The scripts in this repository (`scripts/evaluation/`, `outputs/evaluation/`, `outputs/ablation/`, the figures and the enrolled signatures) implement the **earlier, permissive protocol**. Their output does not match the tables above, and code for the recording-disjoint protocol and the CASIA-B experiments is not included here.
 
 ## Architecture
 
-The verification decision and the auxiliary embedding branch are two separate lanes that do not join — see paper Section III-F for why this is a reviewed design decision, not an oversight (the ablation above shows connecting them costs accuracy).
+The verification decision and the auxiliary embedding branch are two separate lanes that do not join — only the verification path produces the verdict.
 
 ```
                 Video features V, claimed signature C
@@ -105,7 +137,7 @@ The verification decision and the auxiliary embedding branch are two separate la
 │   │   ├── run_gradcam.py           # Explainability (gradient-times-input + Grad-CAM)
 │   │   ├── visualize_keypoints.py   # Publication figure generation
 │   │   └── verify_gait_preservation.py  # Gait-preservation check on face-swap clips
-│   ├── generate_figures/            # Paper figures 5-11, generated from outputs/*.json
+│   ├── generate_figures/            # Figures 5-11, generated from outputs/*.json
 │   ├── inference/
 │   │   └── inference.py             # Single video prediction
 │   └── enrollment/
@@ -122,7 +154,7 @@ The verification decision and the auxiliary embedding branch are two separate la
 │   ├── gradcam.py                   # Grad-CAM + gradient-times-input attribution
 │   ├── visualization.py             # Plotting utilities
 │   └── logger.py                    # Logging utility
-├── figures/                         # All paper figures (1-4 conceptual, 5-11 generated from evaluation output)
+├── figures/                         # Figures (1-4 conceptual, 5-11 generated from evaluation output)
 ├── tests/
 │   └── smoke_test.py                # End-to-end pipeline smoke test (no data/GPU needed)
 ├── ieee_scripts/                    # Setup/verification scripts for the IEEE DataPort release
@@ -135,11 +167,7 @@ The verification decision and the auxiliary embedding branch are two separate la
 │   ├── evaluation/                  # LOOCV results
 │   ├── ablation/                    # Ablation study results
 │   └── gradcam/                     # GradCAM / attribution visualizations
-├── DOCUMENTATION/                   # Dataset abstract, technical overview, context
-├── paper/
-│   ├── deepfake_paper.tex           # Paper source
-│   ├── deepfake_paper.bib           # Bibliography
-│   └── deepfake_paper.pdf           # Compiled paper
+├── DOCUMENTATION/                   # Dataset abstract, technical overview
 ├── LICENSE
 ├── CONTRIBUTING.md
 ├── pyproject.toml                   # Package config (pip install -e .)
@@ -199,7 +227,7 @@ python scripts/evaluation/evaluate.py --checkpoint outputs/checkpoints/checkpoin
 # 6. Run LOOCV (13-fold cross-validation)
 python scripts/evaluation/evaluate.py --loocv --loocv_epochs 30
 
-# 7. Run the definitive ablation (paired LOOCV, see Results above)
+# 7. Run the architecture ablation (earlier protocol)
 python scripts/evaluation/ablation_loocv.py
 
 # 8. Run explainability analysis
@@ -244,7 +272,7 @@ DEEPFAKE OF SubjectA                (similarity: 0.23, confidence: 0.95)
 
 ### Cross-Validation
 
-13-fold leave-one-subject-out cross-validation: every recording of the held-out subject (original and all augmentations) is withheld from training, and normalization statistics are recomputed from the remaining 12 subjects. Reports both per-fold (mean ± std) and pooled statistics — see [Results](#results) for why the two differ.
+13-fold leave-one-subject-out: every recording of the held-out subject (original and all augmentations) is withheld from training, and normalisation statistics are computed from the remaining 12 subjects. References must also exclude the probe and be view-balanced; see [Results](#results).
 
 ## Feature Extraction
 
@@ -263,9 +291,8 @@ If you use this work, please cite the paper and the dataset:
 ```bibtex
 @misc{penwala2026gaitdeepfake,
   title  = {Detecting Face-Swap Deepfakes by Verifying Skeletal Gait Dynamics},
-  author = {Penwala, Arhaan and Arun Raja K, Abhishek and Bharti, Aditya and Sharma, Vibhav},
-  year   = {2026},
-  note   = {Under review}
+  author = {Penwala, Arhaan and Arun Raja K, Abhishek and Bharti, Aditya and Sharma, Vibhav and Johnson, Deepika Roselind},
+  year   = {2026}
 }
 
 @misc{gaitdeepfake13,
